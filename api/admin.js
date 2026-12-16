@@ -1,6 +1,5 @@
 const { rilasciaToken, verificaToken, confronta, segreto, troppo, nota, azzera, aggiorna,
-  leggiRuoli, trovaRuolo, generaCodice } = require('./_lib');
-const { senzaAttivita } = require('./_fasi');
+  leggiRuoli, generaCodice, sostituisciSetup } = require('./_lib');
 
 const bearer = req => String(req.headers.authorization || '').replace(/^Bearer /, '');
 
@@ -22,41 +21,51 @@ module.exports = async (req, res) => {
     return res.json({ token: rilasciaToken() });
   }
 
-  // Completamento tappa: il ruolo viene dal badge (X-Badge). L'admin può indicare un ruolo.
-  if (azione === 'segna_completato') {
-    const { fasciaId, completato } = req.body || {};
-    if (typeof fasciaId !== 'string' || !fasciaId || typeof completato !== 'boolean')
-      return res.status(400).json({ errore: 'Dati mancanti o non validi.' });
-    try {
-      const prog = await aggiorna('programma', async (corrente, leggi) => {
-        let ruolo, gruppo;
-        if (admin && req.body.ruolo) {
-          ruolo = String(req.body.ruolo);
-          gruppo = (await leggiRuoli(leggi)).find(r => r.nome === ruolo)?.gruppo || '';
-        } else {
-          const r = await trovaRuolo(req.headers['x-badge'], leggi);
-          if (!r) throw Object.assign(new Error('Badge non valido o revocato.'), { status: 401 });
-          ruolo = r.nome; gruppo = r.gruppo || '';
-        }
-        if (!admin && corrente.attivo !== true)
-          throw Object.assign(new Error('Evento in pausa: attendi l’avvio prima di completare una tappa.'), { status: 409 });
-        const fase = (corrente.fasce || corrente.items || []).find(f => f.id === fasciaId);
-        if (!fase)
-          throw Object.assign(new Error('La tappa non esiste più nel programma.'), { status: 400 });
-        if (senzaAttivita(fase, ruolo, gruppo))
-          throw Object.assign(new Error('Questo ruolo non ha attività da completare in questa fase.'), { status: 403 });
-        const completamenti = { ...(corrente.completamenti || {}) };
-        const lista = new Set(completamenti[ruolo] || []);
-        if (completato) lista.add(fasciaId); else lista.delete(fasciaId);
-        completamenti[ruolo] = [...lista];
-        return { ...corrente, completamenti };
-      });
-      return res.json({ ok: true, completamenti: prog.completamenti });
-    } catch (e) { return res.status(e.status || 500).json({ errore: e.message }); }
-  }
+  if (azione === 'segna_completato') return res.status(410).json({ errore: 'Il percorso è in sola lettura.' });
 
   // Da qui in poi, solo admin.
   if (!admin) return res.status(401).json({ errore: 'Token mancante o scaduto: rientra come admin.' });
+
+  if (azione === 'setup_sostituisci') {
+    const { identificativo, ruoli, fasce } = req.body;
+    const testo = (v, max) => typeof v === 'string' && v.length <= max;
+    const valido = (v, max) => testo(v, max) && v.trim().length > 0;
+    const data = v => typeof v === 'string' && Number.isFinite(Date.parse(v));
+    if (typeof identificativo !== 'string' || !/^[a-z0-9-]{8,64}$/.test(identificativo)
+      || !Array.isArray(ruoli) || ruoli.length < 1 || ruoli.length > 100
+      || !Array.isArray(fasce) || fasce.length < 1 || fasce.length > 30
+      || Buffer.byteLength(JSON.stringify({ ruoli, fasce }), 'utf8') > 300000)
+      return res.status(400).json({ errore: 'Dati setup non validi.' });
+    if (ruoli.some(r => !r || !valido(r.nome, 80) || !valido(r.gruppo, 150) || r.nome.trim().toLowerCase() === 'admin'))
+      return res.status(400).json({ errore: 'Ruoli non validi.' });
+    const ruoliPuliti = ruoli.map(r => ({ nome: r.nome.trim(), gruppo: r.gruppo.trim() }));
+    const nomi = new Set(ruoliPuliti.map(r => r.nome));
+    if (new Set(ruoliPuliti.map(r => r.nome.toLowerCase())).size !== ruoli.length)
+      return res.status(400).json({ errore: 'Ruoli duplicati.' });
+    const visti = new Set();
+    for (const f of fasce) {
+      if (!f || !valido(f.id, 100) || visti.has(f.id) || !valido(f.titolo, 150)
+        || !data(f.inizio) || !data(f.fine) || Date.parse(f.fine) <= Date.parse(f.inizio)
+        || !testo(f.note, 2000) || !Array.isArray(f.personalizzazioni)
+        || f.personalizzazioni.length !== ruoli.length
+        || f.personalizzazioni.some(p => !p || !nomi.has(p.ruolo) || !valido(p.id, 100)
+          || !testo(p.tappa, 500) || !testo(p.istruzioniSpostamento, 2000) || !testo(p.note, 2000)
+          || typeof p.nessunaAttivita !== 'boolean')
+        || new Set(f.personalizzazioni.map(p => p.ruolo)).size !== ruoli.length)
+        return res.status(400).json({ errore: 'Fasi o assegnazioni incomplete o duplicate.' });
+      visti.add(f.id);
+    }
+    const pulite = fasce.map(f => ({
+      id: f.id, titolo: f.titolo, inizio: f.inizio, fine: f.fine, durataSpostamento: 0, note: f.note,
+      personalizzazioni: f.personalizzazioni.map(p => ({
+        id: p.id, ruolo: p.ruolo, tappa: p.tappa, istruzioniSpostamento: p.istruzioniSpostamento,
+        note: p.note, nessunaAttivita: p.nessunaAttivita
+      }))
+    }));
+    try {
+      return res.json({ ok: true, ...await sostituisciSetup(identificativo, ruoliPuliti, pulite) });
+    } catch (e) { return res.status(e.status || 500).json({ errore: 'Setup non aggiornato.' }); }
+  }
 
   if (azione === 'ruoli_lista') {
     try { return res.json({ ruoli: await leggiRuoli() }); }
@@ -127,10 +136,7 @@ module.exports = async (req, res) => {
             ...f,
             personalizzazioni: (f.personalizzazioni || []).map(p => ({ ...p, ruolo: mappa(p.ruolo) }))
           }));
-          const completamenti = Object.fromEntries(
-            Object.entries(prog.completamenti || {}).map(([k, v]) => [mappa(k), v])
-          );
-          return { ...prog, fasce, completamenti };
+          return { ...prog, fasce };
         });
       }
       // Lo stato si modifica dalla lista badge. Conserva anche i cambi concorrenti.

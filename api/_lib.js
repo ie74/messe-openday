@@ -83,6 +83,34 @@ const aggiorna = async (id, modifica, vuoto = {}) => {
   });
 };
 
+// Il nuovo programma e i ruoli vanno pubblicati insieme. Una copia dei
+// due documenti precedenti resta accessibile solo al backend.
+async function sostituisciSetup(identificativo, ruoli, fasce) {
+  const db = fs(), coll = db.collection('config');
+  const r = coll.doc('ruoli'), p = coll.doc('programma');
+  return db.runTransaction(async tx => {
+    const [sr, sp] = await Promise.all([tx.get(r), tx.get(p)]);
+    const correntiRuoli = sr.exists ? sr.data() : { items: [] };
+    const correnteProgramma = sp.exists ? sp.data() : { fasce: [], attivo: false };
+    if (correnteProgramma.setupId === identificativo)
+      return { ripetuto: true, ruoli: correntiRuoli.items.length, fasce: correnteProgramma.fasce.length };
+    const aggiornato = new Date().toISOString();
+    const [ar, ap] = await Promise.all([
+      tx.get(coll.doc('archivio-' + identificativo + '-ruoli')),
+      tx.get(coll.doc('archivio-' + identificativo + '-programma'))
+    ]);
+    if (ar.exists || ap.exists)
+      throw Object.assign(new Error('Configurazione già importata in precedenza.'), { status: 409 });
+    const prima = new Map((correntiRuoli.items || []).map(x => [x.nome, x.badge]));
+    const items = ruoli.map(x => ({ ...x, attivo: true, badge: prima.get(x.nome) || generaCodice() }));
+    tx.set(coll.doc('archivio-' + identificativo + '-ruoli'), { dati: correntiRuoli, archiviato: aggiornato });
+    tx.set(coll.doc('archivio-' + identificativo + '-programma'), { dati: correnteProgramma, archiviato: aggiornato });
+    tx.set(r, { items, aggiornato });
+    tx.set(p, { fasce, aggiornato, attivo: true, setupId: identificativo });
+    return { ripetuto: false, ruoli: items.length, fasce: fasce.length };
+  });
+}
+
 /* Ruoli e badge. Ogni ruolo ha un codice (badge) che il telefono presenta: il
    server risolve il ruolo da lì, e il telefono non può dichiararne uno proprio. */
 const normalizzaCodice = c => String(c || '').toLowerCase().replace(/[^0-9a-f]/g, '');
@@ -94,5 +122,5 @@ const trovaRuolo = async (codice, lettore = leggi) => {
     return (await leggiRuoli(lettore)).find(r => r.attivo !== false && normalizzaCodice(r.badge) === c) || null;
 };
 
-module.exports = { rilasciaToken, verificaToken, confronta, segreto, troppo, nota, azzera, leggi, scrivi, aggiorna,
+module.exports = { rilasciaToken, verificaToken, confronta, segreto, troppo, nota, azzera, leggi, scrivi, aggiorna, sostituisciSetup,
     normalizzaCodice, generaCodice, leggiRuoli, trovaRuolo };

@@ -23,13 +23,14 @@ function fixture() {
     async runTransaction(update) {
       for (;;) {
         const seen = version;
-        let write;
+        const writes = [];
         const result = await update({
           get: async ref => snapshot(ref.id),
-          set: (ref, data) => { write = [ref.id, structuredClone(data)]; }
+          set: (ref, data) => { writes.push([ref.id, structuredClone(data)]); }
         });
         if (version !== seen) { retries++; continue; }
-        docs.set(...write); version++;
+        for (const write of writes) docs.set(...write);
+        version++;
         return result;
       }
     }
@@ -74,7 +75,7 @@ test('badge identifica il ruolo; query e corpo non possono impersonarne un altro
   const result = await f.call(f.admin,
     { azione: 'segna_completato', ruolo: 'C2', fasciaId: 'f1', completato: true },
     { 'x-badge': '1111-1111-1111-1111' });
-  assert.deepEqual(result.data.completamenti, { C1: ['f1'] });
+  assert.equal(result.code, 410);
   const view = await f.call(f.programma, {}, { 'x-badge': '1111-1111-1111-1111' }, 'GET', { ruolo: 'C2' });
   assert.equal(view.data.ruolo, 'C1');
 });
@@ -84,10 +85,8 @@ test('solo un admin può sospendere e ripristinare un ruolo con lo stesso badge 
   const codice = f.docs.get('ruoli').items[0].badge;
   const headers = { 'x-badge': codice };
   const modifica = { azione: 'ruoli_stato', nome: 'C1', attivo: false };
-  const completa = { azione: 'segna_completato', fasciaId: 'f1', completato: true };
   const programma = f.docs.get('programma');
   programma.fasce[0].personalizzazioni = [{ ruolo: 'C1', tappa: 'Atrio' }];
-  assert.equal((await f.call(f.admin, completa, headers)).code, 200);
   const prima = structuredClone(f.docs.get('programma'));
 
   assert.equal((await f.call(f.admin, modifica, headers)).code, 401);
@@ -98,14 +97,13 @@ test('solo un admin può sospendere e ripristinare un ruolo con lo stesso badge 
   assert.deepEqual(lista.data.ruoli[0], { nome: 'C1', gruppo: 'Corridoio', badge: codice, attivo: false });
   assert.equal((await f.call(f.badge, { codice })).code, 401);
   assert.equal((await f.call(f.programma, {}, headers, 'GET')).code, 401);
-  assert.equal((await f.call(f.admin, { ...completa, completato: false }, headers)).code, 401);
   assert.equal((await f.call(f.badge, { codice: lista.data.ruoli[1].badge })).code, 200);
 
   assert.equal((await f.call(f.admin, { ...modifica, attivo: true }, f.auth)).code, 200);
   assert.equal((await f.call(f.badge, { codice })).data.ruolo, 'C1');
   const ripristinato = await f.call(f.programma, {}, headers, 'GET');
   assert.equal(ripristinato.data.fasce[0].mia.tappa, 'Atrio');
-  assert.deepEqual(ripristinato.data.completamenti, { C1: ['f1'] });
+  assert.equal('completamenti' in ripristinato.data, false);
   assert.deepEqual(f.docs.get('programma'), prima);
 });
 
@@ -120,74 +118,6 @@ test('il salvataggio avanzato con una lista precedente conserva lo stato del ruo
   assert.equal(disabilitazione.code, 200);
   assert.equal(f.docs.get('ruoli').items[0].attivo, false);
   assert.equal((await f.call(f.badge, { codice: ruoli[0].badge })).code, 401);
-});
-
-test('ruolo senza attività vede la fase ma non può completarla, anche via API', async () => {
-  const f = fixture();
-  f.docs.set('programma', { attivo: true, completamenti: {}, fasce: [
-    { id: 'f1', titolo: 'Accoglienza', personalizzazioni: [
-      { ruolo: 'Corridoio', nessunaAttivita: true },
-      { ruolo: 'C2', tappa: 'Atrio', nessunaAttivita: false }
-    ] }
-  ] });
-  const c1 = { 'x-badge': '1111-1111-1111-1111' };
-  const c2 = { 'x-badge': '2222-2222-2222-2222' };
-  const vista = await f.call(f.programma, {}, c1, 'GET');
-  assert.equal(vista.data.fasce.length, 1);
-  assert.equal(vista.data.fasce[0].mia.nessunaAttivita, true);
-  assert.equal((await f.call(f.admin, { azione: 'segna_completato', fasciaId: 'f1', completato: true }, c1)).code, 403);
-  assert.equal((await f.call(f.admin, { azione: 'segna_completato', ruolo: 'C1', fasciaId: 'f1', completato: true }, f.auth)).code, 403);
-  assert.equal((await f.call(f.admin, { azione: 'segna_completato', fasciaId: 'f1', completato: true }, c2)).code, 200);
-  assert.deepEqual(f.docs.get('programma').completamenti, { C2: ['f1'] });
-});
-
-test('badge revocato, tappa inesistente e input incompleto vengono rifiutati', async () => {
-  const f = fixture();
-  assert.equal((await f.call(f.badge, { codice: 'bad' })).code, 401);
-  assert.equal((await f.call(f.admin, { azione: 'segna_completato', fasciaId: 'f1', completato: true })).code, 401);
-  assert.equal((await f.call(f.admin, { azione: 'segna_completato', ruolo: 'C1', fasciaId: 'gone', completato: true }, f.auth)).code, 400);
-  assert.equal((await f.call(f.admin, { azione: 'segna_completato', ruolo: 'C1', fasciaId: 'f1' }, f.auth)).code, 400);
-});
-
-test('completamento idempotente e annullamento', async () => {
-  const f = fixture(), headers = { 'x-badge': '1111-1111-1111-1111' };
-  const body = { azione: 'segna_completato', fasciaId: 'f1', completato: true };
-  await f.call(f.admin, body, headers);
-  const duplicate = await f.call(f.admin, body, headers);
-  assert.deepEqual(duplicate.data.completamenti.C1, ['f1']);
-  const undone = await f.call(f.admin, { ...body, completato: false }, headers);
-  assert.deepEqual(undone.data.completamenti.C1, []);
-});
-
-test('lo staff non può completare tappe mentre l’evento è in pausa', async () => {
-  const f = fixture();
-  f.docs.set('programma', { ...f.docs.get('programma'), attivo: false });
-  const risposta = await f.call(f.admin,
-    { azione: 'segna_completato', fasciaId: 'f1', completato: true },
-    { 'x-badge': '1111-1111-1111-1111' });
-  assert.equal(risposta.code, 409);
-  assert.deepEqual(f.docs.get('programma').completamenti, {});
-});
-
-test('due squadre completano simultaneamente senza perdere dati', async () => {
-  const f = fixture();
-  const responses = await Promise.all(['C1', 'C2'].map(ruolo => f.call(f.admin,
-    { azione: 'segna_completato', ruolo, fasciaId: 'f1', completato: true }, f.auth)));
-  assert.equal(responses.every(r => r.code === 200), true);
-  assert.deepEqual(f.docs.get('programma').completamenti, { C1: ['f1'], C2: ['f1'] });
-  assert.ok(f.retries() > 0, 'Il test deve esercitare un conflitto di scrittura');
-});
-
-test('salvataggio programma e toggle simultanei conservano i completamenti', async () => {
-  const f = fixture();
-  await Promise.all([
-    f.call(f.admin, { azione: 'segna_completato', ruolo: 'C1', fasciaId: 'f1', completato: true }, f.auth),
-    f.call(f.admin, { azione: 'salva', fasce: [{ id: 'f1', titolo: 'Nuovo titolo' }, { id: 'f2' }] }, f.auth),
-    f.call(f.admin, { azione: 'toggle_attivo', attivo: false }, f.auth)
-  ]);
-  assert.deepEqual(f.docs.get('programma').completamenti, { C1: ['f1'] });
-  assert.equal(f.docs.get('programma').fasce[0].titolo, 'Nuovo titolo');
-  assert.equal(f.docs.get('programma').attivo, false);
 });
 
 test('salvare e rigenerare ruoli mantiene gli altri badge e non usa iscrizioni', async () => {
@@ -278,4 +208,28 @@ test('due admin non possono creare simultaneamente lo stesso nome', async () => 
     { azione: 'ruoli_crea', nome, gruppo: 'Corridoio' }, f.auth)));
   assert.deepEqual(responses.map(r => r.code).sort(), [200, 409]);
   assert.equal(f.docs.get('ruoli').items.length, 3);
+});
+
+test('import atomico: solo admin, salva il backup, conserva badge compatibili e non ripete', async () => {
+  const f = fixture();
+  const ruolo = { nome:'C1', gruppo:'Guide' };
+  const fase = { id:'lab', titolo:'Laboratori', inizio:'2026-12-18T18:50:00+01:00',
+    fine:'2026-12-18T19:05:00+01:00', note:'', personalizzazioni:[{
+      id:'lab-C1', ruolo:'C1', tappa:'AutoCAD', istruzioniSpostamento:'Centrale Sud', note:'',
+      nessunaAttivita:false
+    }] };
+  const setup = { azione:'setup_sostituisci', identificativo:'open-day-test-v1', ruoli:[ruolo], fasce:[fase] };
+  assert.equal((await f.call(f.admin, setup, {'x-badge':'1111-1111-1111-1111'})).code,401);
+  assert.equal((await f.call(f.admin, {...setup, ruoli:[ruolo,ruolo]},f.auth)).code,400);
+  assert.equal(f.docs.get('ruoli').items.length,2);
+  const x = await f.call(f.admin,setup,f.auth);
+  assert.equal(x.code,200);
+  assert.deepEqual(x.data,{ok:true,ripetuto:false,ruoli:1,fasce:1});
+  assert.equal(f.docs.get('archivio-open-day-test-v1-ruoli').dati.items.length,2);
+  assert.equal(f.docs.get('archivio-open-day-test-v1-programma').dati.fasce[0].id,'f1');
+  assert.equal(f.docs.get('ruoli').items[0].badge,'1111-1111-1111-1111');
+  assert.equal((await f.call(f.admin,setup,f.auth)).data.ripetuto,true);
+  const nuovo = await f.call(f.programma,{}, {'x-badge':'1111-1111-1111-1111'},'GET');
+  assert.equal(nuovo.data.fasce[0].mia.istruzioniSpostamento,'Centrale Sud');
+  assert.equal('completamenti' in nuovo.data,false);
 });

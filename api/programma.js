@@ -16,13 +16,12 @@ module.exports = async (req, res) => {
       ruolo = r.nome; gruppo = r.gruppo || '';
     }
 
-    const doc = await leggi('programma', { fasce: [], attivo: false, completamenti: {} });
+    const doc = await leggi('programma', { fasce: [], attivo: false });
     const fasce = doc.fasce || doc.items || [];
     res.json({
       admin,
       ruolo,
       attivo: typeof doc.attivo === 'boolean' ? doc.attivo : false,
-      completamenti: doc.completamenti || {},
       fasce: fasce.map(f => ({
         ...f,
         personalizzazioni: admin ? (f.personalizzazioni || []) : [],

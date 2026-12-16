@@ -1,4 +1,4 @@
-const CACHE = 'openday-v10';
+const CACHE = 'openday-v11';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'brand-mark.svg', 'favicon.png?v=9', 'apple-touch-icon.png?v=8',
   'icon-192.png?v=8', 'icon-512.png?v=8', 'icon-maskable-512.png?v=8',

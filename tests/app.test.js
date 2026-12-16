@@ -67,31 +67,6 @@ test('desktop apre direttamente il benvenuto e Android riceve i passaggi adatti'
   assert.doesNotMatch(android.element('#screen').innerHTML, /Safari/);
 });
 
-test('scheda staff sceglie la fase corrente, esclude le inattive e conta solo le tappe previste', () => {
-  const f = frontend();
-  f.run(`aggiornaFocusStaff([
-    { id: 'pausa', titolo: 'Fase senza attività', inizio: '2026-10-22T18:00:00Z', fine: '2026-10-22T19:00:00Z', mia: { nessunaAttivita: true } },
-    { id: 'ora', titolo: 'Accoglienza <famiglie>', inizio: '2026-10-22T18:00:00Z', fine: '2026-10-22T19:00:00Z', mia: { tappa: 'Aula & Magna' } },
-    { id: 'dopo', titolo: 'Laboratori', inizio: '2026-10-22T19:00:00Z', fine: '2026-10-22T20:00:00Z' }
-  ], ['pausa', 'ora', 'ruolo-eliminato'], new Date('2026-10-22T18:30:00Z'))`);
-  const html = f.element('#staffFocus').innerHTML;
-  assert.match(html, /ORA IN PROGRAMMA/);
-  assert.match(html, /Accoglienza &lt;famiglie&gt;/);
-  assert.match(html, /Aula &amp; Magna/);
-  assert.match(html, /1<span> \/ 2 tappe/);
-  assert.doesNotMatch(html, /Fase senza attività/);
-});
-
-test('scheda staff distingue la prossima fase dal percorso completato', () => {
-  const f = frontend();
-  f.run(`window.programmaFocus = [{ id: 'f1', titolo: 'Laboratori', inizio: '2026-10-22T19:00:00Z', fine: '2026-10-22T20:00:00Z' }];
-    aggiornaFocusStaff(window.programmaFocus, [], new Date('2026-10-22T18:00:00Z'))`);
-  assert.match(f.element('#staffFocus').innerHTML, /PROSSIMA FASE/);
-  f.run("aggiornaFocusStaff(window.programmaFocus, ['f1'], new Date('2026-10-22T21:00:00Z'))");
-  assert.match(f.element('#staffFocus').innerHTML, /Hai completato tutte le tappe/);
-  assert.doesNotMatch(f.element('#staffFocus').innerHTML, /id="vaiFase"/);
-});
-
 test('gli header usano il badge o il token admin e gli URL badge codificano il codice', () => {
   const f = frontend();
   assert.equal(f.run('authHeaders()["X-Badge"]'), '1111-1111-1111-1111');
@@ -134,30 +109,6 @@ test('PDF badge include tutti i ruoli, i codici e una seconda pagina dopo otto r
   assert.throws(() => f.run("creaPdfBadge([{ nome: 'Senza codice' }])"), /codice badge/);
 });
 
-test('un errore HTTP ripristina la tappa senza annunciare un successo o salvarlo offline', async () => {
-  const f = frontend({ ok: false, json: async () => ({ errore: 'Errore server' }) }, { completamenti: { C1: [] } });
-  f.run('EventoAttivo = true; inCorso = false; renderStatoTimeline({}, true)');
-  assert.match(f.element('#tl').innerHTML, /Accoglienza/);
-  await f.run("toggleCompletato('f1')");
-  assert.equal(f.run('Completamenti.C1.length'), 0);
-  assert.deepEqual(JSON.parse(f.storage.get('completamenti')), { C1: [] });
-  assert.match(f.element('#banner').innerHTML, /Tappa non salvata: Errore server/);
-  assert.match(f.element('#banner').innerHTML, /banner warn/);
-  assert.equal(f.element('#tl').hidden, true);
-  assert.equal(f.element('#tl').innerHTML, '');
-  assert.equal(f.element('#staffFocus').hidden, true);
-  assert.equal(f.run('salvataggioTappa'), false);
-});
-
-test('il successo del server aggiorna anche la copia locale del programma', async () => {
-  const f = frontend({ ok: true, json: async () => ({ ok: true, completamenti: { C1: ['f1'] } }) },
-    { programma: { fasce: [{ id: 'f1' }], completamenti: {} } });
-  f.run('EventoAttivo = true');
-  await f.run("toggleCompletato('f1')");
-  assert.deepEqual(JSON.parse(f.storage.get('programma')).completamenti, { C1: ['f1'] });
-  assert.equal(f.element('#toast').textContent, 'Tappa completata!');
-});
-
 test('un server indisponibile senza cache non produce un programma di esempio', async () => {
   const f = frontend({ ok: false, status: 503 });
   const result = await f.run('carica()');
@@ -186,18 +137,6 @@ test('una nuova fase raccoglie insieme le istruzioni di più ruoli e rifiuta dup
     /ha già una riga/);
 });
 
-test('ruolo senza attività vede la fase senza pulsante e non invia completamenti', async () => {
-  let richieste = 0;
-  const f = frontend(async () => { richieste++; return { ok: true, json: async () => ({ ok: true }) }; });
-  f.run(`Fasce = [{ id: 'f1', titolo: 'Accoglienza', inizio: '2026-10-10T10:00:00Z',
-    mia: { ruolo: 'C1', nessunaAttivita: true } }]; EventoAttivo = true; inCorso = false; renderList(true)`);
-  assert.match(f.element('#tl').innerHTML, /Accoglienza/);
-  assert.match(f.element('#tl').innerHTML, /Nessuna attività/);
-  assert.doesNotMatch(f.element('#tl').innerHTML, /data-fascia="f1"/);
-  await f.run("toggleCompletato('f1')");
-  assert.equal(richieste, 0);
-});
-
 test('l’assegnazione inattiva viene salvata senza luogo né istruzioni', () => {
   const f = frontend();
   const dati = f.run(`leggiNuoveAssegnazioni({ querySelectorAll: () => [{
@@ -209,43 +148,6 @@ test('l’assegnazione inattiva viene salvata senza luogo né istruzioni', () =>
   assert.equal(dati[0].tappa, '');
   assert.equal(dati[0].istruzioniSpostamento, '');
   assert.equal(dati[0].note, '');
-});
-
-test('staff aggiorna programma e completamenti dal server ogni 2 minuti', async () => {
-  let calls = 0;
-  const f = frontend(async () => ({ ok: true, json: async () => ({
-    attivo: true, completamenti: { C1: calls++ ? ['f1'] : [] },
-    fasce: [{ id: 'f1', titolo: 'Accoglienza', inizio: '2026-10-10T10:00:00Z' }]
-  }) }));
-  await f.run('showTimeline()');
-  const timer = [...f.intervals.values()].find(i => i.ms === 120000);
-  assert.ok(timer);
-  assert.match(f.element('#tl').innerHTML, /Segna come completata/);
-  await timer.callback();
-  assert.match(f.element('#tl').innerHTML, /Tappa completata/);
-});
-
-test('staff vede solo l’avviso in pausa e riceve le fasi quando il server attiva l’evento', async () => {
-  let attivo = false;
-  const f = frontend(async () => ({ ok: true, json: async () => ({
-    attivo, completamenti: {},
-    fasce: [{ id: 'f1', titolo: 'Accoglienza', inizio: '2026-10-10T10:00:00Z' }]
-  }) }));
-  await f.run('showTimeline()');
-  const timer = [...f.intervals.values()].find(i => i.ms === 120000);
-  assert.match(f.element('#banner').innerHTML, /EVENTO IN PAUSA/);
-  assert.equal(f.element('#tl').hidden, true);
-  assert.equal(f.element('#tl').innerHTML, '');
-  attivo = true;
-  await timer.callback();
-  assert.equal(f.element('#tl').hidden, false);
-  assert.match(f.element('#tl').innerHTML, /Accoglienza/);
-  assert.equal(f.element('#staffFocus').hidden, false);
-  attivo = false;
-  await timer.callback();
-  assert.equal(f.element('#tl').hidden, true);
-  assert.equal(f.element('#tl').innerHTML, '');
-  assert.equal(f.element('#staffFocus').hidden, true);
 });
 
 test('staff non mostra fasi salvate quando la rete cade e le ripristina alla riconnessione', async () => {
@@ -260,16 +162,16 @@ test('staff non mostra fasi salvate quando la rete cade e le ripristina alla ric
   assert.match(f.element('#tl').innerHTML, /Accoglienza/);
   rete = false;
   await timer.callback();
-  assert.match(f.element('#banner').innerHTML, /STATO EVENTO NON DISPONIBILE/);
+  assert.match(f.element('#banner').innerHTML, /Programma non disponibile/);
   assert.match(f.element('#banner').innerHTML, /banner warn/);
   assert.equal(f.element('#tl').hidden, true);
   assert.equal(f.element('#tl').innerHTML, '');
-  assert.equal(f.element('#staffFocus').hidden, true);
+  assert.equal(f.element('#staffProgramHeading').hidden, true);
   rete = true;
   await timer.callback();
   assert.equal(f.element('#tl').hidden, false);
   assert.match(f.element('#tl').innerHTML, /Accoglienza/);
-  assert.equal(f.element('#staffFocus').hidden, false);
+  assert.equal(f.element('#staffProgramHeading').hidden, false);
 });
 
 test('staff non mostra un programma malformato restituito dal server', async () => {
@@ -278,23 +180,6 @@ test('staff non mostra un programma malformato restituito dal server', async () 
   assert.match(f.element('#banner').innerHTML, /banner warn/);
   assert.equal(f.element('#tl').hidden, true);
   assert.equal(f.element('#tl').innerHTML, '');
-});
-
-test('admin aggiorna i completamenti ogni 30 secondi mantenendo una bozza di programma', async () => {
-  let calls = 0;
-  const f = frontend(async (url) => url.includes('/programma')
-    ? { ok: true, json: async () => ({ attivo: true,
-      completamenti: { C1: calls++ ? ['f1'] : [] },
-      fasce: [{ id: 'f1', titolo: calls > 1 ? 'Remoto' : 'Originale' }] }) }
-    : { ok: true, json: async () => ({ ruoli: [{ nome: 'C1', gruppo: 'Corridoio' }] }) });
-  f.run("S.role = 'Admin'; S.token = 'test-token'");
-  await f.run('showAdmin()');
-  f.run("Fasce[0].titolo = 'Bozza locale'; sporco = true");
-  const timer = [...f.intervals.values()].find(i => i.ms === 30000);
-  assert.ok(timer);
-  await timer.callback();
-  assert.equal(f.run('Fasce[0].titolo'), 'Bozza locale');
-  assert.equal(f.run('Completamenti.C1[0]'), 'f1');
 });
 
 test('dashboard non considera in ritardo una fase inattiva per il ruolo', async () => {
@@ -310,76 +195,42 @@ test('dashboard non considera in ritardo una fase inattiva per il ruolo', async 
   assert.doesNotMatch(f.element('#tabContent').innerHTML, /Da verificare/);
 });
 
-test('regia distingue conferme, attese, ritardi e ruoli senza attività', () => {
-  const f = frontend();
-  const quadro = f.run(`preparaRegia([
-    { id: 'f1', titolo: 'Accoglienza', inizio: '2026-10-10T19:00:00Z', fine: '2026-10-10T20:04:00Z',
-      personalizzazioni: [{ ruolo: 'Corridoio', nessunaAttivita: true }, { ruolo: 'C2', nessunaAttivita: false }] },
-    { id: 'f2', titolo: 'Laboratori', inizio: '2026-10-10T20:00:00Z', fine: '2026-10-10T20:08:00Z' },
-    { id: 'f3', titolo: 'Saluti', inizio: '2026-10-10T20:09:00Z' }
-  ], [{ nome: 'C1', gruppo: 'Corridoio' }, { nome: 'C2', gruppo: 'Corridoio' }],
-  { C2: ['f2'] }, new Date('2026-10-10T20:10:00Z'), true)`);
-  assert.equal(quadro.fasi[0].conteggi.inattivi, 1);
-  assert.equal(quadro.fasi[0].righe[1].stato, 'ritardo');
-  assert.equal(quadro.fasi[1].righe[0].stato, 'attesa');
-  assert.equal(quadro.fasi[1].righe[1].stato, 'completato');
-  assert.equal(quadro.allerte.length, 2);
-  assert.equal(quadro.allerte[0].fase.id, 'f1');
-  assert.equal(quadro.allerte[0].minuti, 6);
-  assert.equal(quadro.fasi[2].conteggi.ritardo, 0, 'senza fine non si presume un ritardo');
+
+test('il percorso è consultabile prima dell’evento e non ha comandi o allarmi', async () => {
+  const f = frontend({ ok: true, json: async () => ({ attivo: false, fasce: [
+    { id: 'f1', titolo: 'Primo laboratorio', inizio: '2020-01-01T10:00:00Z', fine: '2020-01-01T10:15:00Z',
+      mia: { tappa: 'Fisica 1', istruzioniSpostamento: 'Scala laterale Sud', note: 'Aspetta in corridoio' } },
+    { id: 'f2', titolo: 'Visita libera', inizio: '2020-01-01T10:15:00Z', mia: { nessunaAttivita: true } }
+  ] }) });
+  await f.run('showTimeline()');
+  assert.equal(f.element('#tl').hidden, false);
+  assert.match(f.element('#tl').innerHTML, /Scala laterale Sud/);
+  assert.match(f.element('#tl').innerHTML, /Aspetta in corridoio/);
+  assert.match(f.element('#tl').innerHTML, /Nessuna attività/);
+  assert.doesNotMatch(f.element('#tl').innerHTML, /button|ritardo|completat/i);
+  assert.doesNotMatch(f.element('#screen').innerHTML, /id="clock"/);
 });
 
-test('regia sospende gli allarmi quando l’evento è in pausa e indica fase corrente e prossima', () => {
-  const f = frontend();
-  const quadro = f.run(`preparaRegia([
-    { id: 'f0', inizio: '2026-10-10T19:00:00Z', fine: '2026-10-10T19:30:00Z' },
-    { id: 'f1', inizio: '2026-10-10T20:00:00Z', fine: '2026-10-10T20:30:00Z' },
-    { id: 'f2', inizio: '2026-10-10T21:00:00Z', fine: '2026-10-10T21:30:00Z' }
-  ], [{ nome: 'C1', gruppo: 'Corridoio' }], {}, new Date('2026-10-10T20:10:00Z'), false)`);
-  assert.equal(quadro.allerte.length, 0);
-  assert.equal(quadro.correnti[0].fase.id, 'f1');
-  assert.equal(quadro.prossima.fase.id, 'f2');
-  assert.equal(quadro.fasi[0].righe[0].stato, 'pausa');
-});
-
-test('regia admin mostra alert e dettaglio ruolo, e apre la fase dall’alert', async () => {
+test('la regia mostra percorsi, senza conferme o allarmi', async () => {
   const f = frontend(async url => url.includes('/programma')
-    ? { ok: true, json: async () => ({ attivo: true, completamenti: {}, fasce: [{
-      id: 'f1', titolo: 'Accoglienza', inizio: '2020-01-01T09:00:00Z', fine: '2020-01-01T10:00:00Z',
-      personalizzazioni: [{ ruolo: 'C1', tappa: 'Atrio', istruzioniSpostamento: 'Usa la scala nord' }]
-    }] }) }
-    : { ok: true, json: async () => ({ ruoli: [{ nome: 'C1', gruppo: 'Corridoio' }] }) });
+    ? { ok: true, json: async () => ({ attivo: true, fasce: [{ id:'f1', titolo:'Laboratori', inizio:'2020-01-01T10:00:00Z',
+      personalizzazioni:[{ruolo:'C1', tappa:'Fisica 1', istruzioniSpostamento:'Scala Sud'}] }] }) }
+    : { ok: true, json: async () => ({ ruoli: [{ nome:'C1', gruppo:'Corridoio' }] }) });
   f.run("S.role = 'Admin'; S.token = 'test-token'");
   await f.run('showAdmin()');
   const html = f.element('#tabContent').innerHTML;
-  assert.match(html, /Regia della serata/);
-  assert.match(html, /Aggiornato dal server/);
-  assert.match(html, /Da verificare/);
-  assert.match(html, /Luogo previsto: Atrio/);
-  assert.match(html, /Spostamento: Usa la scala nord/);
-  const dettaglio = { dataset: { fase: 'f1' }, open: false, scrollIntoView() {} };
-  f.element('#tabContent').querySelectorAll = () => [dettaglio];
-  f.element('#tabContent').onclick({ target: { closest: sel => sel === '[data-apri-fase]'
-    ? { dataset: { apriFase: 'f1' } } : null } });
-  assert.equal(dettaglio.open, true);
-  assert.equal(f.run("S.fasiRegiaAperte.has('f1')"), true);
+  assert.match(html, /Percorso: Scala Sud/);
+  assert.doesNotMatch(html, /conferma|ritardo|completat/i);
 });
 
-test('regia si aggiorna dal server ogni 30 secondi conservando le fasi aperte', async () => {
-  let letture = 0;
+test('il refresh conserva la bozza admin', async () => {
+  let n=0;
   const f = frontend(async url => url.includes('/programma')
-    ? { ok: true, json: async () => ({ attivo: true, completamenti: { C1: letture++ ? ['f1'] : [] }, fasce: [{
-      id: 'f1', titolo: 'Accoglienza', inizio: '2020-01-01T09:00:00Z', fine: '2020-01-01T10:00:00Z'
-    }] }) }
-    : { ok: true, json: async () => ({ ruoli: [{ nome: 'C1', gruppo: 'Corridoio' }] }) });
-  f.run("S.role = 'Admin'; S.token = 'test-token'");
+    ? { ok:true, json:async()=>({attivo:false,fasce:[{id:'f1',titolo:'Remoto '+n++,inizio:'2020-01-01T10:00:00Z'}]}) }
+    : { ok:true, json:async()=>({ruoli:[{nome:'C1',gruppo:'Corridoio'}]}) });
+  f.run("S.role='Admin'; S.token='token'");
   await f.run('showAdmin()');
-  assert.match(f.element('#tabContent').innerHTML, /Conferma mancante/);
-  f.run("S.fasiRegiaAperte.add('f1')");
-  const timer = [...f.intervals.values()].find(i => i.ms === 30000);
-  assert.ok(timer);
-  await timer.callback();
-  assert.doesNotMatch(f.element('#tabContent').innerHTML, /Conferma mancante/);
-  assert.match(f.element('#tabContent').innerHTML, /data-fase="f1" open/);
-  assert.match(f.element('#tabContent').innerHTML, /Conferme complete/);
+  f.run("Fasce[0].titolo='Bozza locale'; sporco=true");
+  await [...f.intervals.values()].find(x=>x.ms===30000).callback();
+  assert.equal(f.run('Fasce[0].titolo'),'Bozza locale');
 });

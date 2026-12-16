@@ -255,7 +255,7 @@ const avviaRefresh = (periodo, aggiorna) => {
 };
 const svuotaCacheProgramma = () => {
   for (const key of ['programma', 'completamenti', 'evento_attivo']) store.del(key);
-  Fasce = []; Completamenti = {}; EventoAttivo = false;
+  Fasce = []; EventoAttivo = false;
   S.ultimaSync = null; S.datiOffline = false; S.erroreTimeline = null; S.fasiRegiaAperte.clear();
 };
 
@@ -320,7 +320,6 @@ async function loadRuoliDB() {
 /* ---------- Dati e Fasi ---------- */
 let Fasce = [];
 let EventoAttivo = false;
-let Completamenti = store.get('completamenti', {});
 let inCorso = false;
 let edF = null, edP = null, sporco = false;
 
@@ -556,7 +555,6 @@ async function carica() {
   if (!ONLINE) {
     Fasce = demoFasce();
     EventoAttivo = store.get('evento_attivo', true);
-    Completamenti = store.get('completamenti', {});
     S.datiOffline = true;
     return { demo: true };
   }
@@ -581,18 +579,15 @@ async function carica() {
     if (!r.ok) throw new Error('Il server ha risposto ' + r.status + '.');
     const d = await r.json();
     if (`${S.role}|${S.badge}|${S.token}` !== identita || S.mutationVersion !== versione) return { stale: true };
-    if (!d || typeof d.attivo !== 'boolean' || !Array.isArray(d.fasce)
-      || !d.completamenti || typeof d.completamenti !== 'object' || Array.isArray(d.completamenti)) {
+    if (!d || typeof d.attivo !== 'boolean' || !Array.isArray(d.fasce)) {
       throw new Error('Il programma ricevuto dal server non è valido.');
     }
     store.set('programma', d);
     Fasce = d.fasce;
     EventoAttivo = d.attivo;
-    Completamenti = d.completamenti;
     S.ultimaSync = new Date();
     S.datiOffline = false;
     S.erroreTimeline = null;
-    store.set('completamenti', Completamenti);
     return {};
   } catch (x) {
     if (`${S.role}|${S.badge}|${S.token}` !== identita || S.mutationVersion !== versione) return { stale: true };
@@ -601,374 +596,83 @@ async function carica() {
     if (c) {
       Fasce = c.fasce || [];
       EventoAttivo = typeof c.attivo === 'boolean' ? c.attivo : true;
-      Completamenti = store.get('completamenti', {});
       return { offline: true, errore: x.message };
     }
-    Fasce = []; EventoAttivo = false; Completamenti = {};
+    Fasce = []; EventoAttivo = false;
     return { offline: true, senzaCache: true, errore: x.message };
   }
 }
 
-/* ---------- Checklist Completamento ---------- */
-let salvataggioTappa = false;
-async function toggleCompletato(fasciaId) {
-  const r = S.role;
-  if (!r || salvataggioTappa || !EventoAttivo || S.datiOffline || S.erroreTimeline) return;
-  const fase = Fasce.find(f => f.id === fasciaId);
-  if (!fase || (fase.mia || personalizzazionePer(fase, r, gruppo()))?.nessunaAttivita === true) return;
-  const list = Completamenti[r] || [];
-  const fatto = list.includes(fasciaId);
-  const nuovaLista = fatto ? list.filter(id => id !== fasciaId) : [...list, fasciaId];
-  Completamenti[r] = nuovaLista;
-  salvataggioTappa = true;
-  S.mutationVersion++;
-  renderList(false);
-  try {
-    if (ONLINE) {
-      const risposta = await chiedi(CFG.API + '/admin', {
-        method: 'POST', headers: authHeaders(),
-        body: JSON.stringify({ azione: 'segna_completato', ruolo: r, fasciaId, completato: !fatto })
-      });
-      if (risposta.status === 401 && !isAdmin() && S.role === r) return revocaBadge();
-      const dati = await risposta.json();
-      if (!risposta.ok || !dati.ok) throw new Error(dati.errore || 'Salvataggio della tappa fallito.');
-      if (S.role !== r) return;
-      Completamenti = dati.completamenti || Completamenti;
-    }
-    store.set('completamenti', Completamenti);
-    const programma = store.get('programma');
-    if (programma) store.set('programma', { ...programma, completamenti: Completamenti });
-    avvisa(fatto ? 'Tappa segnata come non completata' : 'Tappa completata!');
-  } catch (e) {
-    if (S.role === r) {
-      Completamenti[r] = list;
-      S.erroreTimeline = 'Tappa non salvata: ' + e.message;
-    }
-  } finally {
-    salvataggioTappa = false;
-    S.mutationVersion++;
-    if ($('#tl')) renderStatoTimeline({}, false);
-  }
-}
-
-/* ---------- Render Timeline ---------- */
-function getStatoOrario(inizio, fine, now) {
-  const s = new Date(inizio), e = fine ? new Date(fine) : null;
-  if (isNaN(s)) return 'later';
-  const f = e && !isNaN(e) ? e : s;
-  if (now >= f) return 'past';
-  if (now >= s) return 'now';
-  return 'next';
-}
-
+/* ---------- Percorso staff: orari e indicazioni, senza conferme ---------- */
 let ultimoHtml = '';
 function renderList(scroll) {
-  if (inCorso || !EventoAttivo || S.datiOffline || S.erroreTimeline) return;
-  const now = new Date();
+  if (inCorso || S.datiOffline || S.erroreTimeline) return;
   const ord = [...Fasce].sort((a, b) => new Date(a.inizio) - new Date(b.inizio));
-  const completatiRole = Completamenti[S.role] || [];
-
-  const html = ord.map((f) => {
+  const html = ord.map(f => {
     const m = f.mia || personalizzazionePer(f, S.role, gruppo());
-    const nessunaAttivita = m?.nessunaAttivita === true;
-    // Senza personalizzazione per questa squadra: niente spostamento, niente luogo personale.
-    const durataSpost = m && !nessunaAttivita ? parseInt(f.durataSpostamento || 0, 10) : 0;
-    const tInizio = new Date(f.inizio);
-    const tFineSpost = new Date(tInizio.getTime() + durataSpost * 60000);
-    const tInizioTappa = durataSpost > 0 ? tFineSpost : tInizio;
-    const tFineTappa = f.fine ? new Date(f.fine) : null;
-
-    const stSpost = durataSpost > 0 ? getStatoOrario(tInizio, tFineSpost, now) : null;
-    const stTappa = getStatoOrario(tInizioTappa, tFineTappa, now);
-
-    const luogoTeam = nessunaAttivita ? '' : (m?.tappa || '');
-    const noteTeam = nessunaAttivita ? (f.note || '') : (m?.note || f.note || '');
-    const istruzioniSpost = nessunaAttivita ? '' : (m?.istruzioniSpostamento || m?.istruzioni || '');
-    const isFatto = !nessunaAttivita && completatiRole.includes(f.id);
-
-    // Ritardo = minuti passati dalla FINE della tappa, se non è ancora segnata come completata.
-    // Dopo 1 minuto: gialla. Dopo 5 minuti: rossa e lampeggiante.
-    const minRitardo = tFineTappa && !isNaN(tFineTappa) ? (now - tFineTappa) / 60000 : -1;
-    const allarme = EventoAttivo && !nessunaAttivita && !isFatto && minRitardo >= 1
-      ? (minRitardo >= 5 ? 'alert' : 'warn')
-      : '';
-    const pillAllarme = allarme === 'alert' ? '<span class="pill alarm-pill">Ritardo critico</span>'
-      : allarme === 'warn' ? '<span class="pill warn-pill">In ritardo</span>' : '';
-
-    let res = '';
-
-    // 1. Bolla Spostamento in Evidenza
-    if (durataSpost > 0) {
-      res += `<li class="it it-spostamento ${stSpost} ${allarme}">
-        <div class="tm">${fmt(tInizio)}<small>fino ${fmt(tFineSpost)}</small></div>
-        <div class="rail"></div>
-        <div class="nd">
-          <span class="eyebrow">${icona('route')} Spostamento</span><h3>Verso ${esc(luogoTeam)}${stSpost === 'now' ? '<span class="pill shift-pill">In corso</span>' : ''}${pillAllarme}</h3>
-          ${istruzioniSpost ? `<p class="mut"><b>Istruzioni:</b> ${esc(istruzioniSpost)}</p>` : ''}
-        </div>
-      </li>`;
-    }
-
-    // 2. Card Tappa / Attività
-    res += `<li class="it ${stTappa} ${isFatto ? 'fatto' : ''} ${allarme}">
-      <div class="tm">${fmt(tInizioTappa)}${dataOk(tFineTappa) ? `<small>fino ${fmt(tFineTappa)}</small>` : ''}</div>
-      <div class="rail"></div>
-      <div class="nd">
-        <h3>${esc(f.titolo)}${nessunaAttivita ? '<span class="pill">Nessuna attività</span>' : stTappa === 'now' ? '<span class="pill">In svolgimento</span>' : ''}${isFatto ? '<span class="pill ok-pill">Completata</span>' : ''}${pillAllarme}</h3>
-        ${luogoTeam ? `<p class="loc">${icona('pin')} ${esc(luogoTeam)}</p>` : ''}
-        ${noteTeam ? `<p class="mut">Nota: ${esc(noteTeam)}</p>` : ''}
-
-        ${nessunaAttivita ? '<p class="mut">Puoi seguire questa fase, ma non hai attività da completare.</p>' : `<div class="chk-box">
-          <button class="chk-btn ${isFatto ? 'done' : ''}" data-fascia="${esc(f.id)}" aria-pressed="${isFatto}" ${salvataggioTappa ? 'disabled' : ''}>
-            ${icona('check')} ${isFatto ? 'Tappa completata' : 'Segna come completata'}
-          </button>
-        </div>`}
-      </div>
-    </li>`;
-
-    return res;
-  }).join('') || '<li class="vuoto">Nessuna fase in programma per questo team.</li>';
-
-  // Riscrive il DOM solo se qualcosa è cambiato: l'orologio aggiorna ogni secondo
-  // e riscrivere sempre il DOM farebbe ripartire il lampeggio di continuo.
+    const inattiva = m?.nessunaAttivita === true;
+    const luogo = inattiva ? '' : (m?.tappa || '');
+    const percorso = inattiva ? '' : (m?.istruzioniSpostamento || m?.istruzioni || '');
+    const nota = inattiva ? (f.note || '') : (m?.note || f.note || '');
+    const inizio = new Date(f.inizio), fine = f.fine ? new Date(f.fine) : null;
+    return `<li class="it next">
+      <div class="tm">${dataOk(inizio) ? fmt(inizio) : '—'}${dataOk(fine) ? `<small>fino ${fmt(fine)}</small>` : ''}</div>
+      <div class="rail"></div><div class="nd">
+        <h3>${esc(f.titolo)}${inattiva ? '<span class="pill">Nessuna attività</span>' : ''}</h3>
+        ${luogo ? `<p class="loc">${icona('pin')} ${esc(luogo)}</p>` : ''}
+        ${percorso ? `<p class="staff-route"><b>Percorso:</b> ${esc(percorso)}</p>` : ''}
+        ${nota ? `<p class="mut staff-note">${esc(nota)}</p>` : ''}
+      </div></li>`;
+  }).join('') || '<li class="vuoto">Nessuna fase in programma per questo ruolo.</li>';
   if (!scroll && html === ultimoHtml) return;
   ultimoHtml = html;
   $('#tl').innerHTML = html;
-  $('#tl').onclick = e => {
-    const button = e.target.closest('[data-fascia]');
-    if (button && !button.disabled) toggleCompletato(button.dataset.fascia);
-  };
-  aggiornaFocusStaff(ord, completatiRole, now);
 }
-
-// La scheda di orientamento usa solo dati già verificati e visibili allo staff.
-function aggiornaFocusStaff(ordinate, completati, now) {
-  const target = $('#staffFocus');
-  if (!target) return;
-  const attive = ordinate.filter(f => (f.mia || personalizzazionePer(f, S.role, gruppo()))?.nessunaAttivita !== true);
-  const inOrario = attive.find(f => dataOk(f.inizio) && new Date(f.inizio) <= now && dataOk(f.fine) && new Date(f.fine) > now);
-  const prossima = attive.find(f => dataOk(f.inizio) && new Date(f.inizio) > now);
-  const fase = inOrario || prossima;
-  const mia = fase && (fase.mia || personalizzazionePer(fase, S.role, gruppo()));
-  const n = attive.filter(f => completati.includes(f.id)).length;
-  const html = `<div class="staff-progress"><span>IL TUO PERCORSO</span><b>${n}<span> / ${attive.length} tappe</span></b></div>
-    <div class="staff-focus-card"><span class="focus-label"><span class="status-dot"></span>${inOrario ? 'ORA IN PROGRAMMA' : prossima ? `PROSSIMA FASE · ${fmt(fase.inizio)}` : 'IL TUO PROGRAMMA'}</span>
-    <h2>${esc(fase?.titolo || (attive.length && n === attive.length ? 'Hai completato tutte le tappe.' : 'Nessuna fase in arrivo.'))}</h2>
-    ${mia?.tappa ? `<p>${icona('pin')} ${esc(mia.tappa)}</p>` : '<p>Consulta qui sotto le tappe della serata.</p>'}
-    ${fase ? `<button class="focus-link" id="vaiFase">Vai alla fase ${icona('arrow')}</button>` : ''}</div>`;
-  if (target.innerHTML === html) return;
-  target.innerHTML = html;
-  $('#vaiFase')?.addEventListener('click', () => {
-    const button = Array.from(document.querySelectorAll('[data-fascia]')).find(b => b.dataset.fascia === fase.id);
-    button?.closest('.it')?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'center' });
-    button?.focus({ preventScroll: true });
-  });
-}
-
-function renderBannerTimeline(d) {
-  let titolo, messaggio;
-  if (d.offline || d.demo || S.datiOffline) {
-    titolo = 'STATO EVENTO NON DISPONIBILE';
-    messaggio = d.errore || 'Non riusciamo a verificare lo stato dell’evento con il server.';
-  } else if (S.erroreTimeline) {
-    titolo = 'ERRORE DI AGGIORNAMENTO';
-    messaggio = S.erroreTimeline;
-  } else if (!EventoAttivo) {
-    titolo = 'EVENTO IN PAUSA';
-    messaggio = 'Il coordinatore non ha ancora attivato l’evento. Il programma comparirà quando inizierà.';
-  }
-  $('#banner').innerHTML = titolo
-    ? `<div class="banner warn staff-status" role="status"><span><b>${titolo}</b><br>${esc(messaggio)}</span><button class="btn mini" id="retry">Riprova</button></div>`
-    : '<div class="banner active"><span class="status-dot"></span><b>Evento attivo</b><span>Segna le tappe quando le completi.</span></div>';
-  $('#retry')?.addEventListener('click', showTimeline);
-}
-
 function renderStatoTimeline(d, scroll) {
-  renderBannerTimeline(d);
-  const lista = $('#tl');
-  const visibile = EventoAttivo && !S.datiOffline && !S.erroreTimeline && !d.offline && !d.demo;
-  lista.hidden = !visibile;
-  if ($('#staffFocus')) $('#staffFocus').hidden = !visibile;
-  if ($('#staffProgramHeading')) $('#staffProgramHeading').hidden = !visibile;
+  const visibile = !(S.datiOffline || S.erroreTimeline || d.offline || d.demo);
+  $('#tl').hidden = !visibile;
+  $('#staffProgramHeading').hidden = !visibile;
+  $('#banner').innerHTML = visibile ? '' : `<div class="banner warn staff-status" role="status"><span>Programma non disponibile. ${esc(d.errore || S.erroreTimeline || '')}</span><button class="btn mini" id="retry">Riprova</button></div>`;
   if (!visibile) {
-    lista.innerHTML = '';
-    lista.onclick = null;
+    $('#tl').innerHTML = '';
     ultimoHtml = '';
-    return;
-  }
-  renderList(scroll);
+    $('#retry')?.addEventListener('click', showTimeline);
+  } else renderList(scroll);
 }
 
-const batto = () => {
-  const c = $('#clock');
-  if (!c) { clearInterval(S.timer); S.timer = 0; return; }
-  c.innerHTML = fmtOrologio(new Date());
-  if (S.role && S.role !== CFG.ADMIN) renderList(false);
-};
-
-/* ---------- Regia admin: orari previsti e conferme ricevute ---------- */
-const SOGLIA_RITARDO = 5 * 60000;
-
-function preparaRegia(fasce, ruoli, completamenti, ora, eventoAttivo) {
-  const adesso = new Date(ora).getTime();
-  const ordinate = [...fasce].sort((a, b) =>
-    (dataOk(a.inizio) ? new Date(a.inizio).getTime() : Infinity)
-    - (dataOk(b.inizio) ? new Date(b.inizio).getTime() : Infinity));
-  const allerte = [];
-
-  const fasi = ordinate.map((fase, indice) => {
-    const inizio = dataOk(fase.inizio) ? new Date(fase.inizio).getTime() : NaN;
-    const fineValida = dataOk(fase.fine) && new Date(fase.fine).getTime() > inizio;
-    const fine = fineValida ? new Date(fase.fine).getTime() : NaN;
-    const prossimoInizio = ordinate.slice(indice + 1)
-      .map(f => dataOk(f.inizio) ? new Date(f.inizio).getTime() : NaN)
-      .find(t => Number.isFinite(t) && t > inizio);
-    const fineGiorno = Number.isFinite(inizio)
-      ? new Date(new Date(inizio).setHours(24, 0, 0, 0)).getTime() : NaN;
-    const limitePrevisto = fineValida ? fine : Math.min(prossimoInizio ?? Infinity, fineGiorno);
-    const tempo = !Number.isFinite(inizio) ? 'senza-orario'
-      : adesso < inizio ? 'futura'
-      : adesso < limitePrevisto ? 'ora' : 'passata';
-    const conteggi = { previsti: 0, completati: 0, attesa: 0, ritardo: 0, inattivi: 0 };
-
-    const righe = ruoli.filter(r => r?.nome && r.attivo !== false).map(ruolo => {
-      const assegnazione = personalizzazionePer(fase, ruolo.nome, ruolo.gruppo || '');
-      const inattivo = assegnazione?.nessunaAttivita === true;
-      const completato = (completamenti[ruolo.nome] || []).includes(fase.id);
-      const minuti = fineValida ? Math.max(0, Math.floor((adesso - fine) / 60000)) : 0;
-      let stato;
-      if (inattivo) { stato = 'inattivo'; conteggi.inattivi++; }
-      else {
-        conteggi.previsti++;
-        if (completato) { stato = 'completato'; conteggi.completati++; }
-        else if (!eventoAttivo) stato = 'pausa';
-        else if (fineValida && adesso >= fine + SOGLIA_RITARDO) {
-          stato = 'ritardo'; conteggi.ritardo++;
-        } else if (fineValida && adesso >= fine) {
-          stato = 'attesa'; conteggi.attesa++;
-        } else if (tempo === 'ora') stato = 'previsto-ora';
-        else if (tempo === 'futura') stato = 'futuro';
-        else stato = 'senza-conferma';
-      }
-      const riga = { ruolo: ruolo.nome, gruppo: ruolo.gruppo || '', assegnazione, stato, minuti };
-      if (stato === 'attesa' || stato === 'ritardo')
-        allerte.push({ fase, riga, minuti, grave: stato === 'ritardo' });
-      return riga;
-    });
-    return { fase, inizio, fine, fineValida, tempo, conteggi, righe };
-  });
-
-  allerte.sort((a, b) => b.minuti - a.minuti);
-  return {
-    fasi, allerte,
-    correnti: fasi.filter(f => f.tempo === 'ora'),
-    prossima: fasi.find(f => f.tempo === 'futura') || null
-  };
-}
-
-const statoRigaRegia = riga => ({
-  inattivo: 'Nessuna attività', completato: 'Completato', pausa: 'Evento in pausa',
-  ritardo: `Conferma mancante da ${riga.minuti} min`,
-  attesa: 'Fine appena passata', 'previsto-ora': 'Previsto ora',
-  futuro: 'In programma', 'senza-conferma': 'Fine non definita',
-})[riga.stato] || 'Orario non definito';
-
+/* ---------- Programma admin, in sola lettura ---------- */
 function renderRegia(contenitore) {
-  const quadro = preparaRegia(Fasce, RuoliDB, Completamenti, new Date(), EventoAttivo);
-  const sync = S.datiOffline
-    ? `Dati locali${S.ultimaSync ? ` · ultimo contatto ${S.ultimaSync.toLocaleTimeString('it-IT')}` : ' · nessuna connessione al server'}`
-    : `Aggiornato dal server alle ${S.ultimaSync?.toLocaleTimeString('it-IT') || '--:--'}`;
-  const corrente = quadro.correnti.length
-    ? quadro.correnti.map(({ fase, conteggi }) => `<div class="regia-now-item">
-        <b>${esc(fase.titolo)}</b>
-        <span>${fmt(fase.inizio)}${dataOk(fase.fine) ? `–${fmt(fase.fine)}` : ' · fine non definita'}</span>
-        <small>${conteggi.completati}/${conteggi.previsti} confermati</small>
-      </div>`).join('')
-    : '<p class="mut">Nessuna fase prevista in questo momento.</p>';
-  const prossima = quadro.prossima
-    ? `Prossima: <b>${esc(quadro.prossima.fase.titolo)}</b> alle ${fmt(quadro.prossima.fase.inizio)}`
-    : 'Nessuna fase successiva in programma.';
-  const allerte = !EventoAttivo
-    ? '<p class="mut">Il monitoraggio delle conferme è sospeso mentre l’evento è in pausa.</p>'
-    : quadro.allerte.length
-      ? quadro.allerte.map(({ fase, riga, minuti, grave }) => `<button type="button" class="regia-alert ${grave ? 'grave' : ''}" data-apri-fase="${esc(fase.id)}">
-          <span class="regia-alert-time">${minuti} min</span>
-          <span><b>${esc(riga.ruolo)}</b><small>${esc(fase.titolo)} · fine prevista ${fmt(fase.fine)}${riga.assegnazione?.tappa ? ` · ${esc(riga.assegnazione.tappa)}` : ''}</small></span>
-          <span class="regia-alert-label">${grave ? 'Da verificare' : 'Conferma attesa'}</span>
-        </button>`).join('')
-      : '<p class="mut">Nessuna conferma scaduta.</p>';
-  const fasi = quadro.fasi.map(({ fase, fineValida, tempo, conteggi, righe }) => {
-    const stato = tempo === 'ora' ? 'Prevista ora' : tempo === 'futura' ? 'In programma'
-      : !righe.length ? 'Ruoli non disponibili'
-      : !conteggi.previsti ? 'Nessuna attività'
-      : conteggi.ritardo ? `${conteggi.ritardo} da verificare`
-      : conteggi.attesa ? `${conteggi.attesa} conferme attese`
-      : conteggi.previsti && conteggi.completati === conteggi.previsti ? 'Conferme complete'
-      : !EventoAttivo ? 'Evento in pausa'
-      : !fineValida ? 'Fine non definita' : 'Conferme mancanti';
-    return `<details class="regia-phase ${tempo}" data-fase="${esc(fase.id)}" ${S.fasiRegiaAperte.has(fase.id) ? 'open' : ''}>
-      <summary>
-        <span class="regia-phase-time">${fmt(fase.inizio)}${fineValida ? `<small>${fmt(fase.fine)}</small>` : ''}</span>
-        <span class="regia-phase-title"><b>${esc(fase.titolo)}</b><small>${esc(stato)}</small></span>
-        <span class="regia-phase-count">${conteggi.completati}/${conteggi.previsti} confermati</span>
-      </summary>
-      <div class="regia-phase-body">
-        ${fase.note ? `<p class="mut">Nota generale: ${esc(fase.note)}</p>` : ''}
-        ${!fineValida ? '<p class="mut">Fine non definita: non si calcola il ritardo per questa fase.</p>' : ''}
-        ${righe.length ? `<ul class="regia-role-list">${righe.map(riga => `<li>
-          <div><b>${esc(riga.ruolo)}</b>${riga.gruppo && riga.gruppo !== riga.ruolo ? `<small>${esc(riga.gruppo)}</small>` : ''}</div>
-          <div><span>${riga.stato === 'inattivo' ? 'Nessun luogo richiesto' : `Luogo previsto: ${esc(riga.assegnazione?.tappa || 'non specificato')}`}</span>
-            ${riga.stato !== 'inattivo' && riga.assegnazione?.istruzioniSpostamento ? `<small>Spostamento: ${esc(riga.assegnazione.istruzioniSpostamento)}</small>` : ''}
-            ${riga.stato !== 'inattivo' && riga.assegnazione?.note ? `<small>${esc(riga.assegnazione.note)}</small>` : ''}</div>
-          <span class="regia-state ${riga.stato}">${esc(statoRigaRegia(riga))}</span>
-        </li>`).join('')}</ul>` : '<p class="mut">Nessun ruolo disponibile: controlla la sezione Ruoli e badge.</p>'}
-      </div>
-    </details>`;
-  }).join('') || '<p class="mut">Nessuna fase in programma.</p>';
-
-  contenitore.innerHTML = `<div class="regia">
-    <header class="regia-heading"><div><span class="regia-eyebrow">CENTRALE OPERATIVA</span><h2>Regia della serata</h2></div><small class="regia-sync">${esc(sync)}</small></header>
-    ${sporco ? '<p class="banner warn">Sono presenti modifiche al programma non ancora salvate sul server.</p>' : ''}
-    ${!RuoliDB.length ? '<p class="banner warn">Elenco ruoli non disponibile: non è possibile calcolare le conferme. Controlla Ruoli e badge o la connessione.</p>' : ''}
-    <div class="regia-top">
-      <section class="regia-panel" aria-labelledby="regia-now-title"><h3 id="regia-now-title">Previsto ora</h3>${corrente}<p class="regia-next">${prossima}</p></section>
-      <section class="regia-panel" aria-labelledby="regia-alert-title"><h3 id="regia-alert-title">Da seguire <span class="regia-count">${quadro.allerte.length}</span></h3><div class="regia-alerts">${allerte}</div></section>
-    </div>
-    <section class="regia-program" aria-labelledby="regia-program-title"><h3 id="regia-program-title">Programma e ruoli</h3><p class="mut">Apri una fase per vedere chi ha confermato. Gli orari indicano il programma previsto, non la posizione reale dei ruoli.</p><div class="regia-phases">${fasi}</div></section>
-  </div>`;
+  const fasi = [...Fasce].sort((a,b) => new Date(a.inizio) - new Date(b.inizio));
+  contenitore.innerHTML = `<div class="regia"><header class="regia-heading"><h2>Programma della serata</h2></header>
+    ${sporco ? '<p class="banner warn">Modifiche non ancora salvate.</p>' : ''}
+    <div class="regia-phases">${fasi.map(f => `<details class="regia-phase" data-fase="${esc(f.id)}" ${S.fasiRegiaAperte.has(f.id) ? 'open' : ''}>
+      <summary><b>${fmt(new Date(f.inizio))}</b><span>${esc(f.titolo)}</span><span>${f.fine ? fmt(new Date(f.fine)) : ''}</span></summary>
+      <div class="regia-phase-body">${f.note ? `<p>${esc(f.note)}</p>` : ''}<ul class="regia-role-list">
+      ${RuoliDB.map(r => {
+        const p = personalizzazionePer(f, r.nome, r.gruppo);
+        const istruzioni = p?.istruzioniSpostamento || p?.istruzioni;
+        return `<li><b>${esc(r.nome)}</b><div>${!p || p.nessunaAttivita ? 'Nessuna attività assegnata' : `<span>${esc(p.tappa || '')}</span>${istruzioni ? `<small>Percorso: ${esc(istruzioni)}</small>` : ''}${p.note ? `<small>${esc(p.note)}</small>` : ''}`}</div></li>`;
+      }).join('')}</ul></div></details>`).join('') || '<p class="mut">Nessuna fase in programma.</p>'}</div></div>`;
   contenitore.onclick = e => {
-    const pulsante = e.target.closest('[data-apri-fase]');
-    if (pulsante) {
-      const dettaglio = [...contenitore.querySelectorAll('.regia-phase')]
-        .find(el => el.dataset.fase === pulsante.dataset.apriFase);
-      if (dettaglio) {
-        dettaglio.open = true;
-        S.fasiRegiaAperte.add(dettaglio.dataset.fase);
-        dettaglio.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-      return;
-    }
-    const sommario = e.target.closest('.regia-phase > summary');
-    if (sommario) {
-      const dettaglio = sommario.parentElement;
-      if (dettaglio.open) S.fasiRegiaAperte.delete(dettaglio.dataset.fase);
-      else S.fasiRegiaAperte.add(dettaglio.dataset.fase);
-    }
+    const d = e.target.closest('.regia-phase > summary')?.parentElement;
+    if (!d) return;
+    if (d.open) S.fasiRegiaAperte.delete(d.dataset.fase);
+    else S.fasiRegiaAperte.add(d.dataset.fase);
   };
 }
 
 /* ---------- Schermata 4: Timeline Utente ---------- */
 const sezioniStaff = [
-  { id: 'task', nome: 'Task', icona: 'check' },
-  { id: 'laboratori', nome: 'Laboratori', icona: 'pin', immagine: 'piantina-laboratori.png', altezza: 737 },
-  { id: 'fase-libera', nome: 'Fase libera', icona: 'route', immagine: 'piantina-fase-libera.png', altezza: 760 }
+  { id: 'task', nome: 'Percorso', icona: 'route' },
+  { id: 'laboratori', nome: 'Laboratori', icona: 'pin', immagine: 'piantina-laboratori.png', altezza: 768 },
+  { id: 'fase-libera', nome: 'Fase libera', icona: 'route', immagine: 'piantina-fase-libera.png', altezza: 768 }
 ];
 
 async function showTimeline() {
   fermaInterazioni();
   const vista = S.vista;
   inCorso = true;
-  screen.innerHTML = `<header class="top staff-top">${marchio()}<div class="live-clock"><span>ORA LOCALE</span><b id="clock"></b></div></header>
+  screen.innerHTML = `<header class="top staff-top">${marchio()}</header>
     <div class="wrap staff-wrap">
       <div class="staff-heading"><div><span class="eyebrow">IL TUO RUOLO</span><h1>${esc(S.role || 'Staff')}</h1><p class="mut">${esc(gruppo() || 'Squadra Open Day')}</p></div><button class="chip" id="chg">Cambia badge</button></div>
       <div class="tabs staff-tabs" id="staffTabs" role="tablist" aria-label="Sezioni del ruolo" hidden>
@@ -978,8 +682,7 @@ async function showTimeline() {
       </div>
       <section id="staff-panel-task" role="tabpanel" aria-labelledby="staff-tab-task" tabindex="0">
         <div id="banner"><div class="banner warn staff-status" role="status">Verifica dello stato dell’evento...</div></div>
-        <section id="staffFocus" aria-label="La tua prossima fase" hidden></section>
-        <h2 class="program-heading" id="staffProgramHeading" hidden>Le tappe della serata <span>IN ORDINE DI ORARIO</span></h2>
+        <h2 class="program-heading" id="staffProgramHeading" hidden>Il percorso della serata <span>IN ORDINE DI ORARIO</span></h2>
         <ol class="tl" id="tl" hidden></ol>
       </section>
       ${sezioniStaff.slice(1).map(({ id, nome, immagine, altezza }) => `<section id="staff-panel-${id}" class="staff-map"
@@ -1031,8 +734,6 @@ async function showTimeline() {
     if ($('#staffTabs').hidden) selezionaTab('task');
   };
 
-  $('#clock').innerHTML = fmtOrologio(new Date());
-  clearInterval(S.timer); S.timer = setInterval(batto, 1000);
 
   const d = await carica();
   if (d.revocato || d.stale || S.vista !== vista) return;
@@ -1041,7 +742,6 @@ async function showTimeline() {
   mostraSezioni(d);
   renderStatoTimeline(d, true);
   avviaRefresh(120000, async valida => {
-    if (salvataggioTappa) return;
     const aggiornati = await carica();
     if (!valida() || aggiornati.revocato || aggiornati.stale) return;
     mostraSezioni(aggiornati);
@@ -1071,23 +771,11 @@ async function showAdmin() {
       <button class="chip" id="admLogout">Esci da Admin</button>
     </header>
     <div class="wrap admin-wrap">
-      <div class="admin-heading"><span class="eyebrow">COORDINAMENTO</span><h1>La serata, sotto controllo.</h1><p class="mut">Programma, squadre e conferme in un unico posto.</p></div>
+      <div class="admin-heading"><span class="eyebrow">COORDINAMENTO</span><h1>Programma Open Day.</h1><p class="mut">Fasi, percorsi e badge dello staff.</p></div>
       <div class="banner bad" id="adminSync" ${dati.offline ? '' : 'hidden'}>${dati.offline ? `${esc(dati.errore)} I dati potrebbero non essere aggiornati.` : ''}</div>
-      <!-- Toggle Attivazione Generale -->
-      <div class="toggle-card ${EventoAttivo ? 'active' : ''}">
-        <div class="toggle-info">
-          <h3>${EventoAttivo ? 'EVENTO ATTIVO' : 'EVENTO IN PAUSA / IN ATTESA'}</h3>
-          <p>${EventoAttivo ? 'Le tappe e gli indicatori di ritardo sono attivi.' : 'Attiva l\'evento quando il programma deve iniziare.'}</p>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="toggleEvt" aria-label="Attiva l’evento per tutto lo staff" ${EventoAttivo ? 'checked' : ''}>
-          <span class="slider"></span>
-        </label>
-      </div>
-
       <!-- Navigation Tabs -->
       <nav class="tabs" aria-label="Sezioni coordinamento">
-        <button class="tab-btn ${S.tabAdmin === 'timeline' ? 'active' : ''}" id="tabTl">${icona('route')}<span>Regia</span></button>
+        <button class="tab-btn ${S.tabAdmin === 'timeline' ? 'active' : ''}" id="tabTl">${icona('route')}<span>Programma</span></button>
         <button class="tab-btn ${S.tabAdmin === 'dashboard' ? 'active' : ''}" id="tabDash">${icona('team')}<span>Squadre</span></button>
         <button class="tab-btn ${S.tabAdmin === 'modifica' ? 'active' : ''}" id="tabMod">${icona('edit')}<span>Fasi</span></button>
         <button class="tab-btn ${S.tabAdmin === 'ruoli' ? 'active' : ''}" id="tabRuoli">${icona('qr')}<span>Badge</span></button>
@@ -1105,52 +793,6 @@ async function showAdmin() {
     showRoles();
   };
 
-  $('#toggleEvt').onchange = async e => {
-    const val = e.target.checked;
-    const precedente = EventoAttivo;
-    e.target.disabled = true;
-    S.operazioneAdmin = true;
-    S.mutationVersion++;
-    EventoAttivo = val;
-    store.set('evento_attivo', val);
-    
-    $('.toggle-card').className = `toggle-card ${val ? 'active' : ''}`;
-    $('.toggle-info h3').textContent = val ? 'EVENTO ATTIVO' : 'EVENTO IN PAUSA / IN ATTESA';
-    $('.toggle-info p').textContent = val ? 'Le tappe e gli indicatori di ritardo sono attivi.' : 'Attiva l\'evento quando il programma deve iniziare.';
-
-    if (ONLINE) {
-      try {
-        const risposta = await chiedi(CFG.API + '/admin', {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + S.token },
-          body: JSON.stringify({ azione: 'toggle_attivo', attivo: val })
-        });
-        const dati = await risposta.json();
-        if (!risposta.ok || !dati.ok) throw new Error(dati.errore || 'Salvataggio fallito.');
-        avvisa(val ? 'Evento ATTIVATO per tutto lo staff' : 'Evento messo in PAUSA');
-      } catch (err) {
-        EventoAttivo = precedente; store.set('evento_attivo', precedente);
-        e.target.checked = precedente;
-        $('.toggle-card').className = `toggle-card ${precedente ? 'active' : ''}`;
-        $('.toggle-info h3').textContent = precedente ? 'EVENTO ATTIVO' : 'EVENTO IN PAUSA / IN ATTESA';
-        $('.toggle-info p').textContent = precedente ? 'Le tappe e gli indicatori di ritardo sono attivi.' : 'Attiva l\'evento quando il programma deve iniziare.';
-        avvisa('Stato evento non salvato: ' + err.message, true);
-      }
-    }
-    e.target.disabled = false;
-    S.operazioneAdmin = false;
-    S.mutationVersion++;
-    if (S.tabAdmin === 'timeline' || S.tabAdmin === 'dashboard') renderTab();
-  };
-
-  const aggiornaStatoEvento = () => {
-    const toggle = $('#toggleEvt');
-    if (!toggle || toggle.disabled) return;
-    toggle.checked = EventoAttivo;
-    $('.toggle-card').className = `toggle-card ${EventoAttivo ? 'active' : ''}`;
-    $('.toggle-info h3').textContent = EventoAttivo ? 'EVENTO ATTIVO' : 'EVENTO IN PAUSA / IN ATTESA';
-    $('.toggle-info p').textContent = EventoAttivo ? 'Le tappe e gli indicatori di ritardo sono attivi.' : 'Attiva l\'evento quando il programma deve iniziare.';
-  };
-
   $('#tabContent').oninput = () => { bozzaForm = true; };
   $('#tabContent').onchange = () => { bozzaForm = true; };
 
@@ -1160,46 +802,13 @@ async function showAdmin() {
     c.onclick = null;
 
     if (S.tabAdmin === 'dashboard') {
-      const now = new Date();
-      let html = '<div class="dashboard-grid">';
-      
-      TUTTE_LE_SQUADRE.forEach(sq => {
-        const gruppoSq = gruppoDiRuolo(sq);
-        const attive = Fasce.filter(f => personalizzazionePer(f, sq, gruppoSq)?.nessunaAttivita !== true);
-        const nTotali = attive.length;
-        const rawCompl = Completamenti[sq] || [];
-        // Filtra solo le tappe attualmente esistenti in Fasce e rimuovi duplicati
-        const validCompl = Array.from(new Set(rawCompl.filter(id => attive.some(f => f.id === id))));
-
-        const nCompletati = validCompl.length;
-        const perc = nTotali > 0 ? Math.min(100, Math.round((nCompletati / nTotali) * 100)) : 0;
-
-        let inRitardo = false;
-        attive.forEach(f => {
-          if (EventoAttivo && dataOk(f.fine) && new Date(f.fine).getTime() + SOGLIA_RITARDO <= now.getTime()
-            && !validCompl.includes(f.id)) {
-            inRitardo = true;
-          }
-        });
-
-        const isComplete = nTotali > 0 && nCompletati === nTotali;
-        const statusClass = isComplete ? 'completed' : inRitardo ? 'late' : '';
-        const badgeLabel = nTotali === 0 ? 'Nessuna attività' : isComplete ? 'Completato' : inRitardo ? 'Da verificare' : 'In Corso';
-        const badgeClass = isComplete ? 'ok' : inRitardo ? 'late' : 'idle';
-
-        html += `<div class="team-card ${statusClass}">
-          <div class="team-head">
-            <h4>${esc(sq)}</h4>
-            <span class="badge-status ${badgeClass}">${badgeLabel}</span>
-          </div>
-          <p class="mut" style="font-size:0.85rem">${nCompletati} su ${nTotali} tappe completate (${perc}%)</p>
-          <div class="p-bar-bg">
-            <div class="p-bar-fill" style="width: ${perc}%"></div>
-          </div>
-        </div>`;
-      });
-      html += '</div>';
-      c.innerHTML = html;
+      c.innerHTML = '<div class="dashboard-grid">' + RuoliDB.map(r => {
+        const n = Fasce.filter(f => {
+          const p = personalizzazionePer(f, r.nome, r.gruppo);
+          return p && !p.nessunaAttivita;
+        }).length;
+        return `<article class="team-card"><h4>${esc(r.nome)}</h4><p class="mut">${esc(r.gruppo || '')} · ${n === 0 ? 'Nessuna attività' : n + ' fasi assegnate'}</p></article>`;
+      }).join('') + '</div>';
     } else if (S.tabAdmin === 'timeline') {
       renderRegia(c);
     } else if (S.tabAdmin === 'modifica') {
@@ -1393,7 +1002,6 @@ async function showAdmin() {
     if (mantieniBozza) Fasce = fasceLocali;
     await loadRuoliDB();
     if (!valida()) return;
-    aggiornaStatoEvento();
     const banner = $('#adminSync');
     if (banner) {
       banner.hidden = !aggiornati.offline;
